@@ -790,6 +790,13 @@ class LayoutAssignment:
                 self.segments[(term, kernel_layout)] = (segment_cost, frozenset(shared))
                 best[kernel_layout] = ranked
 
+        # TODO: remove these debug prints
+        print("UPDATE KERNELS:")
+        for kernel in self.kernels:
+            print(kernel)
+        print("amount: ", len(self.kernels))
+        print("\n\n")
+
     def search(self, term):
         """Pick the minimum-cost kernel DAG for `term`.
 
@@ -824,6 +831,13 @@ class LayoutAssignment:
         best_layout, _best_cost = min(
             self.kernel_costs[term].items(), key=_search_sort_key
         )
+
+        # TODO: remove these debug prints
+        print("BEST LAYOUT:")
+        print(self.kernels[term][best_layout])
+
+        print("\n\n")
+
         return self.kernels[term][best_layout]
 
     def remove_duplicate_kernels(self, kernels):

@@ -94,28 +94,43 @@ def direct_kernels(term, window, a_kernel):
     """
     best = None
     a_layout = a_kernel.layout
+    # TODO: remove these debug prints
+    print("CONV PLACEMENTS for input:", a_layout)
     for fill in FILLS:
         dims = direct_dims(window, a_layout, fill)
         if dims is None:
+            print(f"  {fill:<8} skipped: direct_dims gives no layout")
             continue
         z_dims, out_dims = dims
         z_layout = Layout(term, [], z_dims, a_layout.n, a_layout.secret)
         output_layout = Layout(term, [], out_dims, a_layout.n, a_layout.secret)
         # Z has to sit on the input, so that only the taps rotate.
         if window_mismatches(window, a_layout, z_layout):
+            print(f"  {fill:<8} skipped: window mismatches  out={output_layout}")
             continue
         try:
             window_keys(window, a_layout, z_layout)
         except ValueError:
             # a layout that does not hold every element the window reads
+            print(f"  {fill:<8} skipped: missing window elements  out={output_layout}")
             continue
         kernel = Kernel(
             KernelOp.CONV_DIRECT, [a_kernel, z_layout, window], output_layout
         )
         compacted = find_compaction(kernel)
         cost = KernelCost(compacted, "lan").total_cost()
+        print(f"  {fill:<8} cost={cost:.2f}")
+        print(f"           direct:  {kernel}")
+        print(f"           compact: {compacted}")
         if best is None or cost < best[0]:
             best = (cost, {kernel, compacted})
+            best_fill = fill
+    if best:
+        print(f"  kept: {best_fill} (cost={best[0]:.2f})")
+    else:
+        print("  kept: nothing")
+    print("amount: ", len(best[1]) if best else 0)
+    print("\n\n")
     return best[1] if best else set()
 
 
