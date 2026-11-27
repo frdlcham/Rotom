@@ -117,6 +117,20 @@ def tiling_heuristic(dims, n):
     return all_tiles
 
 
+def _remap(dim, swap):
+    """Hashable key of a single dim, with its index remapped through `swap`."""
+    idx = swap.get(dim.dim, dim.dim)
+    return (str(dim.dim_type), -1 if idx is None else idx, dim.extent, dim.stride)
+
+
+def _layout_key(layout, swap=None):
+    """Hashable key of a layout's dims; `swap` optionally remaps dim indices."""
+    swap = swap or {}
+    # ct_dims are kept sorted by (dim, stride), so re-sort after remapping
+    ct = sorted((_remap(d, swap) for d in layout.ct_dims), key=lambda k: (k[1], k[3]))
+    return (tuple(ct), tuple(_remap(d, swap) for d in layout.slot_dims))
+
+
 def gen_tensor(term, secret, shape, n):
     # if the number of elements in a tensor is greater than the
     # size of a ciphertext, then the tensor will need to be tiled.
@@ -134,6 +148,29 @@ def gen_tensor(term, secret, shape, n):
             )
             kernel = Kernel(KernelOp.TENSOR, [], layout)
             kernels.append(kernel)
+        if (len(dims)==4): 
+            # Assuming: C=0,T=1,H=2,W=3
+            # Assuming: switching H and W with each other doesn't effect the overal effect of the layout
+            # 'duplicate layouts' where the only difference is that H and W have been swapped around should be thrown away
+            # This halves the amount of layouts considered
+            
+            H, W = 2, 3
+            swap_hw = {H: W, W: H}
+
+            # keep only the canonical layout of each H<->W pair
+            kernels = [
+                kernel
+                for kernel in kernels
+                if _layout_key(kernel.layout) <= _layout_key(kernel.layout, swap_hw)
+            ]
+
+            # TODO: remove these debug prints
+            print("KERNELS:")
+            for kernel in kernels:
+                print(kernel)
+            print("amount: ", len(kernels))
+            print("\n\n")
+        
         return kernels
 
     if num_elems > n:
