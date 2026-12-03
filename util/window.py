@@ -134,20 +134,10 @@ def dim_positions(layout, dim, extent):
 _INDEX_CACHE = {}
 
 
-def position_indices(layout, shape):
-    """The tensor index held at each position of `layout`.
-
-    Returns:
-        A ``(num_ct * n, len(shape))`` array, row ``ct * n + slot``. A row is
-        -1 where the position holds no element (a gap, padding past `shape`)
-        or holds a copy other than the first.
-    """
-    shape = tuple(int(s) for s in shape)
-    key = (layout.layout_str(), int(layout.n), shape)
-    if key in _INDEX_CACHE:
-        return _INDEX_CACHE[key]
+def _indices_at(layout, shape, positions):
+    """The tensor index held at each of `positions` (``ct * n + slot``) of
+    `layout`, -1 where it holds none (see ``position_indices``)."""
     n = int(layout.n)
-    positions = np.arange(layout.num_ct() * n, dtype=np.int64)
     index = np.zeros((positions.shape[0], len(shape)), dtype=np.int32)
     held = np.ones(positions.shape[0], dtype=bool)
     for dims, coord in (
@@ -162,10 +152,51 @@ def position_indices(layout, shape):
                 index[:, piece.dim] += digit * piece.stride
     held &= (index < np.asarray(shape, dtype=np.int64)).all(axis=1)
     index[~held] = -1
+    return index
+
+
+def position_indices(layout, shape):
+    """The tensor index held at each position of `layout`.
+
+    Returns:
+        A ``(num_ct * n, len(shape))`` array, row ``ct * n + slot``. A row is
+        -1 where the position holds no element (a gap, padding past `shape`)
+        or holds a copy other than the first.
+    """
+    shape = tuple(int(s) for s in shape)
+    key = (layout.layout_str(), int(layout.n), shape)
+    if key in _INDEX_CACHE:
+        return _INDEX_CACHE[key]
+    n = int(layout.n)
+    positions = np.arange(layout.num_ct() * n, dtype=np.int64)
+    index = _indices_at(layout, shape, positions)
     # A table is a few MB per ciphertext; a kernel needs two at a time.
     if len(_INDEX_CACHE) >= 4:
         _INDEX_CACHE.clear()
     _INDEX_CACHE[key] = index
+    return index
+
+
+_CT_INDEX_CACHE = {}
+
+
+def ct_position_indices(layout, shape, ct):
+    """The rows of ``position_indices`` for one ciphertext: ``(n, len(shape))``.
+
+    A layout over many ciphertexts (a conv's ``Z``) has a table far larger
+    than the one ciphertext a group reads.
+    """
+    shape = tuple(int(s) for s in shape)
+    ct = int(ct)
+    key = (layout.layout_str(), int(layout.n), shape, ct)
+    if key in _CT_INDEX_CACHE:
+        return _CT_INDEX_CACHE[key]
+    n = int(layout.n)
+    positions = np.arange(ct * n, (ct + 1) * n, dtype=np.int64)
+    index = _indices_at(layout, shape, positions)
+    if len(_CT_INDEX_CACHE) >= 64:
+        _CT_INDEX_CACHE.clear()
+    _CT_INDEX_CACHE[key] = index
     return index
 
 
@@ -383,11 +414,9 @@ class GroupWeights:
         """
         window = self.window
         spec = window.spec
-        n = self.n
-        z = position_indices(self.z_layout, window.z_shape)
-        z = z[self.z_ct * n : (self.z_ct + 1) * n]
-        x = position_indices(self.in_layout, window.in_shape)
-        x = np.roll(x[self.in_ct * n : (self.in_ct + 1) * n], -self.shift, axis=0)
+        z = ct_position_indices(self.z_layout, window.z_shape, self.z_ct)
+        x = ct_position_indices(self.in_layout, window.in_shape, self.in_ct)
+        x = np.roll(x, -self.shift, axis=0)
 
         related = (z[:, 0] >= 0) & (x[:, 0] >= 0)
         values = {label: z[:, i] for i, label in enumerate(window.z_labels)}
@@ -415,6 +444,92 @@ class GroupWeights:
         source = np.asarray(source, dtype=np.float64).reshape(self.window.filter_shape)
         out[slots] = source[index]
         return out
+
+
+def plaintext_period(code):
+    """The smallest power-of-two period of a plaintext.
+
+    A plaintext with period ``p`` is ``n / p`` copies of its first ``p``
+    slots, so it compresses to ``p`` slots.
+
+    Args:
+        code: one value per slot; equal values are equal weights
+    """
+    # A period p (a power of two) divides every larger power of two up to n,
+    # so halve while the plaintext repeats: one compare settles the many
+    # that do not compress.
+    period = code.shape[0]
+    while period > 1:
+        half = period // 2
+        if not np.array_equal(code[:half], code[half:period]):
+            break
+        period = half
+    return period
+
+
+def _free_ct_digits(window, z_layout):
+    """The ``Z`` ciphertext pieces whose digit does not change a group's
+    pattern of weights, as (position stride, extent).
+
+    A label of ``Z`` that the input does not hold and no window reads (a
+    conv's output channel) only picks which filter elements a group holds.
+    When the label lies wholly on ciphertexts, within its true extent, it is
+    one value per ``Z`` ciphertext and always held: the groups of two
+    ciphertexts that differ only in it hold different weights at the same
+    slots, so their plaintexts have the same period.
+    """
+    spec = window.spec
+    bases = {relation.base for relation in spec.relations}
+    free = []
+    for dim, label in enumerate(window.z_labels):
+        if label in spec.lhs or label in bases:
+            continue
+        pieces = [d for d in z_layout.get_dims() if d.dim == dim]
+        if any(d in z_layout.slot_dims for d in pieces):
+            continue
+        reach = sum((d.extent - 1) * d.stride for d in pieces) + 1
+        if pieces and reach <= window.z_shape[dim]:
+            free.append(dim)
+    dims = z_layout.ct_dims
+    return [
+        (int(stride), int(piece.extent))
+        for piece, stride in zip(dims, _position_strides(dims))
+        if piece.dim in free and piece.dim_type == DimType.FILL
+    ]
+
+
+_PERIOD_CACHE = {}
+
+
+def plaintext_periods(window, in_layout, z_layout):
+    """The period of each group's plaintext, one per row of ``window_keys``.
+
+    Two slots hold the same weight when they hold the same filter element,
+    and a slot no pair fills holds 0. The weights themselves are not read: two
+    filter elements are taken to differ.
+    """
+    key = (window, in_layout.layout_str(), z_layout.layout_str(), int(z_layout.n))
+    if key in _PERIOD_CACHE:
+        return _PERIOD_CACHE[key]
+    keys = window_keys(window, in_layout, z_layout)
+    n = int(z_layout.n)
+    # Groups whose Z ciphertexts differ only in free digits have the same
+    # pattern of weights, so the same period: compute it once per class.
+    classes = keys.copy()
+    for stride, extent in _free_ct_digits(window, z_layout):
+        classes[:, 0] -= (classes[:, 0] // stride) % extent * stride
+    classes, inverse = np.unique(classes, axis=0, return_inverse=True)
+    periods = np.empty(classes.shape[0], dtype=np.int64)
+    for i, group in enumerate(classes):
+        slots, index = GroupWeights(window, in_layout, z_layout, group).entries()
+        code = np.zeros(n, dtype=np.int64)
+        code[slots] = np.ravel_multi_index(index, window.filter_shape) + 1
+        periods[i] = plaintext_period(code)
+    periods = periods[inverse.reshape(-1)]
+    if len(_PERIOD_CACHE) >= 4096:
+        _PERIOD_CACHE.clear()
+    _PERIOD_CACHE[key] = periods
+    return periods
 
 
 def layout_shape(layout):

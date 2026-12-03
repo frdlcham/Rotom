@@ -22,6 +22,7 @@ from copy import deepcopy as copy
 
 # import frontend terms
 
+from assignment.egraph import LayoutEGraph
 from assignment.gen.gen_binop import gen_binop
 from assignment.gen.gen_const import gen_const
 from assignment.gen.gen_concat import gen_concat
@@ -46,7 +47,7 @@ from ir.analysis.shape import Shape
 # import ir components
 from ir.dim import DimType
 from ir.kernel import Kernel, KernelDag, KernelOp
-from ir.kernel_cost import KernelCost
+from ir.kernel_cost import KernelCost, set_plaintext_slot_price
 from ir.layout import Layout
 from ir.layout_utils import dimension_merging
 from ir.roll import Roll
@@ -147,6 +148,14 @@ class LayoutAssignment:
             ev = os.environ.get("ROTOM_CHANNEL_GAP_ALIGN_WEIGHT", "").strip()
             if ev:
                 self.channel_gap_align_weight = float(ev)
+
+        # ``args.egraph`` grows each term's layouts with the rewrite rules of
+        # ``assignment.egraph``. ``args.plaintext_weight`` is the price of a
+        # conv's plaintext that does not compress (all ``n`` slots); one that
+        # compresses to ``p`` slots costs ``p / n`` of it.
+        self.use_egraph = bool(getattr(args, "egraph", False))
+        self.egraph = None
+        self.plaintext_weight = float(getattr(args, "plaintext_weight", 0.0) or 0.0)
 
         self.secret = Secret(self.comp)
         self.shape = Shape(self.comp)
@@ -261,6 +270,10 @@ class LayoutAssignment:
         self.secret.run()
         self.shape.run()
 
+        set_plaintext_slot_price(self.plaintext_weight / self.n)
+        if self.use_egraph:
+            self.egraph = LayoutEGraph(self.comp)
+
         for term in self.comp.post_order():
             operands = term.cs[0] if term.op == TensorOp.CONCAT else term.cs
             for operand in operands:
@@ -279,6 +292,15 @@ class LayoutAssignment:
 
             # update kernel map
             self.update_kernels(term, kernels)
+
+            # rewrite the term's layouts into new e-nodes of its class
+            if self.egraph and self.egraph.fires_on(term, self.secret.secret[term]):
+                nodes = {
+                    layout: dag.kernel for layout, dag in self.kernels[term].items()
+                }
+                rewritten = self.egraph.saturate(term, nodes, self.kernel_costs[term])
+                if rewritten:
+                    self.update_kernels(term, self.shape_check(rewritten))
 
         # find cheapest layout assignment
         assignment = self.search(self.comp)
@@ -790,12 +812,12 @@ class LayoutAssignment:
                 self.segments[(term, kernel_layout)] = (segment_cost, frozenset(shared))
                 best[kernel_layout] = ranked
 
-        # TODO: remove these debug prints
-        print("UPDATE KERNELS:")
-        for kernel in self.kernels:
-            print(kernel)
-        print("amount: ", len(self.kernels))
-        print("\n\n")
+        # # TODO: remove these debug prints
+        # print("UPDATE KERNELS:")
+        # for kernel in self.kernels:
+        #     print(kernel)
+        # print("amount: ", len(self.kernels))
+        # print("\n\n")
 
     def search(self, term):
         """Pick the minimum-cost kernel DAG for `term`.
@@ -832,11 +854,11 @@ class LayoutAssignment:
             self.kernel_costs[term].items(), key=_search_sort_key
         )
 
-        # TODO: remove these debug prints
-        print("BEST LAYOUT:")
-        print(self.kernels[term][best_layout])
+        # # TODO: remove these debug prints
+        # print("BEST LAYOUT:")
+        # print(self.kernels[term][best_layout])
 
-        print("\n\n")
+        # print("\n\n")
 
         return self.kernels[term][best_layout]
 

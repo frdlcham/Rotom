@@ -16,13 +16,13 @@ def gen_conv3d(term, cs_kernels, shapes):
     """Generates the CONV_DIRECT kernels of a CONV3D term and their compactions."""
     window = conv_window(Conv3dArgs.from_term(term), shapes[0], shapes[1])
 
-    # TODO: remove these debug prints
     window_kernels_output = window_kernels(term, window, cs_kernels)
 
-    print("CONV 3D window kernels:")
-    for kernel in window_kernels_output:
-        print(kernel)
-    print("amount: ", len(window_kernels_output))
-    print("\n\n")
+    # # TODO: remove these debug prints
+    # print("CONV 3D window kernels:")
+    # for kernel in window_kernels_output:
+    #     print(kernel)
+    # print("amount: ", len(window_kernels_output))
+    # print("\n\n")
 
     return window_kernels_output

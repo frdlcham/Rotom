@@ -94,8 +94,8 @@ def direct_kernels(term, window, a_kernel):
     """
     best = None
     a_layout = a_kernel.layout
-    # TODO: remove these debug prints
-    print("CONV PLACEMENTS for input:", a_layout)
+    # # TODO: remove these debug prints
+    # print("CONV PLACEMENTS for input:", a_layout)
     for fill in FILLS:
         dims = direct_dims(window, a_layout, fill)
         if dims is None:
@@ -129,7 +129,7 @@ def direct_kernels(term, window, a_kernel):
         print(f"  kept: {best_fill} (cost={best[0]:.2f})")
     else:
         print("  kept: nothing")
-    print("amount: ", len(best[1]) if best else 0)
+    # print("amount: ", len(best[1]) if best else 0)
     print("\n\n")
     return best[1] if best else set()
 

@@ -132,7 +132,10 @@ def gen_tensor(term, secret, shape, n):
         # 'duplicate layouts' where the only difference is that H and W have been swapped around
         # aren't generated: only permutations with H before W are kept (halves the layouts considered)
         H, W = 2, 3
-        CTHW = (len(dims) == 4)
+        # only a [C, T, H, W] tensor that holds both H and W (a 5-D filter,
+        # or a 4-D tensor with an axis of extent one, has no H<->W pair)
+        present = {dim.dim for dim in dims}
+        CTHW = len(shape) == 4 and H in present and W in present
         for perm in itertools.permutations(dims):
             perm = list(perm)
             if CTHW:
@@ -146,13 +149,13 @@ def gen_tensor(term, secret, shape, n):
             kernel = Kernel(KernelOp.TENSOR, [], layout)
             kernels.append(kernel)
 
-        if CTHW:
-            # TODO: remove these debug prints
-            print("KERNELS:")
-            for kernel in kernels:
-                print(kernel)
-            print("amount: ", len(kernels))
-            print("\n\n")
+        # if CTHW:
+        #     # TODO: remove these debug prints
+        #     print("KERNELS:")
+        #     for kernel in kernels:
+        #         print(kernel)
+        #     print("amount: ", len(kernels))
+        #     print("\n\n")
 
         return kernels
 

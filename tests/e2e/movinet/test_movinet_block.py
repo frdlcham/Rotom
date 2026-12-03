@@ -46,6 +46,10 @@ class BlockShape:
     n: int  # slots per ciphertext
 
 
+# the layout search with the e-graph's rewrite rules (``assignment.egraph``),
+# pricing a conv plaintext that does not compress like one multiply
+EGRAPH = dict(egraph=True, plaintext_weight=10.0)
+
 # the block from the table
 BLOCK = BlockShape(32, 184, 56, 5, 28, (5, 3, 3), (1, 2, 2), n=32768)
 # the same structure, small enough to compile quickly; like the block's, its
@@ -141,12 +145,20 @@ def test_block_shapes():
 def test_block_layout(shape):
     """Only the layout search: no lowering, no backend, no check.
 
-    The args are ``_run``'s, so the layouts are the ones the compile tests
-    run."""
+    The args are ``_run``'s with ``EGRAPH``, so the layouts are the ones
+    ``test_small_block_compiles_with_egraph`` runs."""
     term, _ = block_ir(shape)
     args = get_default_args()
     args.n = shape.n
-    _show_layouts(LayoutAssignment(term, args).run())
+    for name, value in EGRAPH.items():
+        setattr(args, name, value)
+    assignment = LayoutAssignment(term, args)
+    _show_layouts(assignment.run())
+    if assignment.egraph is None:
+        return
+    print("\ne-graph rewrites:")
+    for rule, count in sorted(assignment.egraph.stats.added.items()):
+        print(f"  {rule:<40} {count:>5}")
 
 
 def test_small_block_compiles():
@@ -155,10 +167,23 @@ def test_small_block_compiles():
     _show_layouts(kernel)
 
 
+def test_small_block_compiles_with_egraph():
+    """The layouts the e-graph rewrites to lower to the right values."""
+    term, inputs = block_ir(SMALL)
+    kernel = _run(term, inputs, SMALL.n, **EGRAPH)
+    _show_layouts(kernel)
+
+
 @pytest.mark.slow
 def test_block_compiles():
     term, inputs = block_ir(BLOCK)
     kernel = _run(term, inputs, BLOCK.n)
+    _show_layouts(kernel)
+
+@pytest.mark.slow
+def test_block_compiles_with_egraph():
+    term, inputs = block_ir(BLOCK)
+    kernel = _run(term, inputs, BLOCK.n, **EGRAPH)
     _show_layouts(kernel)
 
 

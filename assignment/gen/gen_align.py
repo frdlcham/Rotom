@@ -708,12 +708,12 @@ def conv_dimensions(alignment, kernels):
         )
         aligned_kernels.append((conv_a_kernel, b_extent_kernel))
 
-    # TODO: remove these debug prints
-    print("CONV ALIGNED KERNELS: ")
-    for kernel in aligned_kernels:
-        print(kernel)
-    print("amount: ", len(aligned_kernels))
-    print("\n\n")
+    # # TODO: remove these debug prints
+    # print("CONV ALIGNED KERNELS: ")
+    # for kernel in aligned_kernels:
+    #     print(kernel)
+    # print("amount: ", len(aligned_kernels))
+    # print("\n\n")
     return aligned_kernels
 
 
@@ -1248,12 +1248,12 @@ def match_layout(spec, kernels, alignment, roll_flag):
             continue
         matched.append((a_kernel, b_kernel))
 
-    # TODO: remove these debug prints
-    print("MATCHED : ")
-    for match in matched:
-        print(match)
-    print("amount: ", len(matched))
-    print("\n\n")
+    # # TODO: remove these debug prints
+    # print("MATCHED : ")
+    # for match in matched:
+    #     print(match)
+    # print("amount: ", len(matched))
+    # print("\n\n")
     
     return matched
 

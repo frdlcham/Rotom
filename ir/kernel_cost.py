@@ -16,9 +16,32 @@ import math
 from ir.dim import DimType
 from ir.kernel import KernelOp
 from util.util import get_slot_dims, prod
-from util.window import conversion_layouts, relayout_ops, summed_pieces, window_ops
+from util.window import (
+    conversion_layouts,
+    plaintext_periods,
+    relayout_ops,
+    summed_pieces,
+    window_ops,
+)
 
 from .layout_utils import dimension_merging
+
+# The price of storing one plaintext slot, in the units of the cost model.
+# A conv's plaintext with power-of-two period ``p`` compresses to ``p`` slots,
+# so its ``pt`` count is ``p`` (see ``util.window.plaintext_periods``). At 0,
+# the default, plaintexts are free and are not even counted.
+_PLAINTEXT_SLOT_PRICE = 0.0
+
+
+def set_plaintext_slot_price(price):
+    """Set the price of one stored plaintext slot (0 turns the count off)."""
+    global _PLAINTEXT_SLOT_PRICE
+    _PLAINTEXT_SLOT_PRICE = float(price)
+
+
+def plaintext_slot_price():
+    """The price of one stored plaintext slot."""
+    return _PLAINTEXT_SLOT_PRICE
 
 
 class KernelCost:
@@ -68,6 +91,7 @@ class KernelCost:
                     "add": 0.5,  # Increased from 0.0001 to reflect actual cost
                     "mul": 10.0,  # Increased from 0.006 to reflect actual cost
                     "rot": 4.0,  # Increased from 0.006 to reflect actual cost (key switching)
+                    "pt": _PLAINTEXT_SLOT_PRICE,
                 }
             case "wan":
                 # 100mbps
@@ -79,6 +103,7 @@ class KernelCost:
                     "add": 0.5,
                     "mul": 10.0,
                     "rot": 4.0,
+                    "pt": _PLAINTEXT_SLOT_PRICE,
                 }
             case _:
                 raise NotImplementedError(f"network: {self.network}")
@@ -579,6 +604,10 @@ class KernelCost:
         a_kernel, z_layout, window = self.kernel.cs
         for op, count in window_ops(window, a_kernel.layout, z_layout).items():
             ops[op] += count
+        if _PLAINTEXT_SLOT_PRICE:
+            # the slots of the compressed plaintexts
+            periods = plaintext_periods(window, a_kernel.layout, z_layout)
+            ops["pt"] = ops.get("pt", 0) + int(periods.sum())
         return ops
 
     # -------------------------------------------------------------------------

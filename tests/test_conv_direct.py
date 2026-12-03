@@ -273,9 +273,11 @@ def test_cost_counts_the_lowered_circuit(stride, padding):
     assert _he_ops({0: lowered.env[conv[0]]}) == KernelCost(conv[0], "lan").ops()
 
 
-def _run(term, inputs, n):
+def _run(term, inputs, n, **overrides):
     args = get_default_args()
     args.n = n
+    for name, value in overrides.items():
+        setattr(args, name, value)
     args.backend = "toy"
     args.benchmark = "conv_direct"
     results, kernel = run_compiler_and_backend(term, inputs, args, "toy")
