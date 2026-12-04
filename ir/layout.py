@@ -65,8 +65,11 @@ class Layout:
                 self.ct_dims.insert(0, dim)
             elif dim.extent > n:
                 assert dim.extent % n == 0
-                slot_split_dim = Dim(dim.dim, n, dim_type=dim.dim_type)
-                ct_split_dim = Dim(dim.dim, dim.extent // n, n, dim_type=dim.dim_type)
+                # [d:e:s] -> [d:e/n:s*n] (ct) and [d:n:s] (slots)
+                slot_split_dim = Dim(dim.dim, n, dim.stride, dim_type=dim.dim_type)
+                ct_split_dim = Dim(
+                    dim.dim, dim.extent // n, dim.stride * n, dim_type=dim.dim_type
+                )
                 self.slot_dims.insert(0, slot_split_dim)
                 self.ct_dims.insert(0, ct_split_dim)
                 n //= dim.extent

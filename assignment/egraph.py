@@ -161,10 +161,15 @@ class Rule:
 
 
 class ChannelsInnermost(Rule):
-    """``[c:e:1]`` -> ``[c:e/2^k:2^k] ... [c:2^k:1]``, the low channels last.
+    """The low ``2^k`` channels gathered in one innermost piece ``[c:2^k:1]``.
 
-    ``k`` runs up to all of the piece (``2^k = e``: every channel innermost).
-    It does not fire again on a layout whose innermost piece is a channel.
+    The low channels are the chain of channel pieces from stride 1 up, each
+    starting where the one before ends (``[c:4:1]``, ``[c:2:4]``, ``[c:4:8]``),
+    wherever they are in the layout, across a pad or the ciphertexts. The
+    pieces wholly below ``2^k`` move innermost, the one that straddles it keeps
+    its top in place: ``[c:4:8];[c:2:4]pad(..)[c:4:1]`` -> ``[c:4:8];pad(..)
+    [c:8:1]`` for ``k = 3``. ``k`` runs up to the whole chain, skipping the
+    ``2^k`` the innermost piece already holds.
     """
 
     name = "channels-innermost"
@@ -173,23 +178,44 @@ class ChannelsInnermost(Rule):
         return readers.compressing
 
     def rewrite(self, dims, readers):
-        if dims and dims[-1].dim == CHANNEL:
+        chain = []  # the low channel pieces, by stride
+        stride = 1
+        while True:
+            at = next(
+                (
+                    i
+                    for i, piece in enumerate(dims)
+                    if piece.dim == CHANNEL
+                    and piece.dim_type == DimType.FILL
+                    and piece.stride == stride
+                    and piece.extent >= 2
+                    and _is_power_of_2(piece.extent)
+                ),
+                None,
+            )
+            if at is None:
+                break
+            chain.append(at)
+            stride *= dims[at].extent
+        if not chain:
             return
-        for at, piece in enumerate(dims):
-            if (
-                piece.dim != CHANNEL
-                or piece.stride != 1
-                or piece.extent < 2
-                or not _is_power_of_2(piece.extent)
-            ):
-                continue
-            for k in range(1, int(math.log2(piece.extent)) + 1):
-                inner = 2**k
-                rest = [d for i, d in enumerate(dims) if i != at]
-                if inner < piece.extent:
-                    outer = Dim(CHANNEL, piece.extent // inner, inner)
-                    rest = list(dims[:at]) + [outer] + list(dims[at + 1 :])
-                yield rest + [Dim(CHANNEL, inner, 1)]
+        last = dims[-1]
+        held = last.extent if last.dim == CHANNEL and last.stride == 1 else 1
+        for k in range(1, int(math.log2(stride)) + 1):
+            inner = 2**k
+            if inner <= held:
+                continue  # already innermost
+            rest = []
+            for at, piece in enumerate(dims):
+                if at in chain:
+                    top = piece.stride * piece.extent
+                    if top <= inner:
+                        continue  # wholly in the innermost piece
+                    if piece.stride < inner:
+                        rest.append(Dim(CHANNEL, top // inner, inner))
+                        continue
+                rest.append(piece)
+            yield rest + [Dim(CHANNEL, inner, 1)]
 
 
 class StrideSteps(Rule):
@@ -333,9 +359,9 @@ class LayoutEGraph:
         comp,
         shapes: Optional[Dict] = None,
         rules: Tuple[Rule, ...] = RULES,
-        max_rounds: int = 3,
+        max_rounds: int = 5,
         max_sources: int = 4,
-        max_new: int = 512,
+        max_new: int = 2048,
     ):
         self.readers = find_readers(comp)
         for term, readers in self.readers.items():
