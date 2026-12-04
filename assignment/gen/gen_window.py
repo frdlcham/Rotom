@@ -20,7 +20,7 @@ Key functions:
 
 import math
 
-from ir.dim import Dim, DimType
+from ir.dim import Dim, DimType, Pad
 from util.util import prod, round_to_ceiling_power_of_2
 
 
@@ -118,7 +118,7 @@ def output_dims(spec, a_dims, b_dims, out_extents):
 def materialized_shape(layout):
     """The tensor shape a layout holds: the product of extents per dim."""
     shape = {}
-    for dim in layout.get_dims():
+    for dim in layout.pieces():
         if dim.dim_type == DimType.EMPTY or dim.dim is None:
             continue
         shape[dim.dim] = shape.get(dim.dim, 1) * dim.extent
@@ -185,50 +185,65 @@ def direct_dims(window, a_layout, fill):
     spec = window.spec
     z_dim = {label: i for i, label in enumerate(window.z_labels)}
     num_ct_pieces = len(a_layout.ct_dims)
-    pieces = a_layout.ct_dims + a_layout.slot_dims
+    # (piece, on a ciphertext, the pad it is in or None), a pad's pieces in
+    # place of the pad; ``pads`` keeps each pad's extent
+    entries = []
+    pads = {}
+    for at, dim in enumerate(a_layout.ct_dims + a_layout.slot_dims):
+        if isinstance(dim, Pad):
+            pads[at] = dim.extent
+            entries += [(piece, False, at) for piece in dim.dims]
+        else:
+            entries.append((dim, at < num_ct_pieces, None))
+    pieces = [piece for piece, _, _ in entries]
 
     windows = {}
     for relation in spec.relations:
         lhs_dim = spec.lhs.index(relation.label)
         at = [i for i, piece in enumerate(pieces) if piece.dim == lhs_dim]
-        plan = _window_pieces(
-            [pieces[i] for i in at],
-            round_to_ceiling_power_of_2(window.extent(relation.base)),
-            relation.stride,
-        )
+        out_extent = window.extent(relation.base)
+        if not any(entries[i][2] is not None for i in at):
+            # out of a pad, a dim is held in a power of two
+            out_extent = round_to_ceiling_power_of_2(out_extent)
+        plan = _window_pieces([pieces[i] for i in at], out_extent, relation.stride)
         if plan is None:
             return None
         windows.update({i: (z_dim[relation.base], p) for i, p in zip(at, plan)})
 
-    # (piece, how it may be filled, whether it is a ciphertext piece)
+    # (piece, how it may be filled, whether it is a ciphertext piece, its pad)
     dims = []
-    for at, piece in enumerate(pieces):
-        in_ct = at < num_ct_pieces
+    for at, (piece, in_ct, pad) in enumerate(entries):
         if piece.dim is None:
             # A gap stays free. Replication is read at its first copy, so a
             # replicated slot piece is free too and replicated ciphertexts
             # are not carried.
             if not in_ct:
-                dims.append((Dim(None, piece.extent, 1, DimType.EMPTY), "gaps", False))
+                dims.append(
+                    (Dim(None, piece.extent, 1, DimType.EMPTY), "gaps", False, pad)
+                )
         elif at not in windows:
             dims.append(
                 (
                     Dim(z_dim[spec.lhs[piece.dim]], piece.extent, piece.stride),
                     None,
                     in_ct,
+                    pad,
                 )
             )
         else:
             base, (gap, extent, stride, freed) = windows[at]
             if gap > 1 and not in_ct:
-                dims.append((Dim(None, gap, 1, DimType.EMPTY), "gaps", False))
+                dims.append((Dim(None, gap, 1, DimType.EMPTY), "gaps", False, pad))
             if extent > 1:
-                dims.append((Dim(base, extent, stride), None, in_ct))
+                dims.append((Dim(base, extent, stride), None, in_ct, pad))
             if freed > 1 and not in_ct:
-                dims.append((Dim(None, freed, 1, DimType.EMPTY), "strides", False))
+                dims.append(
+                    (Dim(None, freed, 1, DimType.EMPTY), "strides", False, pad)
+                )
 
     # Labels only the filter holds: free pieces first, innermost at stride 1,
-    # and what is left on a leading ciphertext piece.
+    # and what is left on a leading ciphertext piece. A pad's free pieces are
+    # left free: their extents need not divide the label's.
     leading = []
     wanted = {"none": (), "strides": ("strides",), "gaps": ("strides", "gaps")}[fill]
     for label in spec.out:
@@ -238,29 +253,45 @@ def direct_dims(window, a_layout, fill):
         room = round_to_ceiling_power_of_2(extent)
         stride = 1
         for at in range(len(dims) - 1, -1, -1):
-            piece, free, _ = dims[at]
-            if free not in wanted or room == 1:
+            piece, free, _, pad = dims[at]
+            if free not in wanted or room == 1 or pad is not None:
                 continue
             take = min(piece.extent, room)
-            filled = [(Dim(z_dim[label], take, stride), None, False)]
+            filled = [(Dim(z_dim[label], take, stride), None, False, None)]
             if take < piece.extent:
                 gap = Dim(None, piece.extent // take, 1, DimType.EMPTY)
-                filled.insert(0, (gap, None, False))
+                filled.insert(0, (gap, None, False, None))
             dims[at : at + 1] = filled
             room //= take
             stride *= take
         if math.ceil(extent / stride) > 1:
             leading.append(
-                (Dim(z_dim[label], math.ceil(extent / stride), stride), None, True)
+                (
+                    Dim(z_dim[label], math.ceil(extent / stride), stride),
+                    None,
+                    True,
+                    None,
+                )
             )
 
+    # The pieces of a pad stay in a pad of the same extent: they take the
+    # same slots, the windowed ones as their output and the freed positions.
     summed = set(window.summed)
     z_dims = []
     out_dims = []
-    for piece, _, in_ct in leading + dims:
-        z_dims.append(piece)
+    z_pad, out_pad, current = [], [], None
+    for piece, _, in_ct, pad in leading + dims + [(None, None, None, None)]:
+        if pad != current and current is not None:
+            z_dims.append(Pad(z_pad, pads[current]))
+            out_dims.append(Pad(out_pad, pads[current]))
+            z_pad, out_pad = [], []
+        current = pad
+        if piece is None:
+            break
+        z_into, out_into = (z_pad, out_pad) if pad is not None else (z_dims, out_dims)
+        z_into.append(piece)
         if piece.dim not in summed:
-            out_dims.append(piece)
+            out_into.append(piece)
         elif not in_ct:
-            out_dims.append(Dim(None, piece.extent, 1, DimType.EMPTY))
+            out_into.append(Dim(None, piece.extent, 1, DimType.EMPTY))
     return z_dims, out_dims

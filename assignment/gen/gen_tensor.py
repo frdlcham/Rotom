@@ -117,7 +117,28 @@ def tiling_heuristic(dims, n):
     return all_tiles
 
 
+def fixed_layout(term, secret, n):
+    """The layout a TENSOR term was given (``TensorTerm.Tensor(..., layout)``),
+    or None.
+
+    Only a layout with a pad is taken: the search never makes one yet. The
+    layouts other tensors are given have never been taken (some of the tests
+    that give them do not pass with them), so they are still ignored.
+    """
+    layout_str = getattr(term, "layout", None)
+    if not layout_str or "pad(" not in layout_str:
+        return None
+    parsed = Layout.from_string(layout_str, n, secret)
+    layout = Layout(term, parsed.rolls, parsed.get_dims(), n, secret)
+    return layout
+
+
 def gen_tensor(term, secret, shape, n):
+    # a layout given with the tensor is the only one it takes
+    layout = fixed_layout(term, secret, n)
+    if layout is not None:
+        return [Kernel(KernelOp.TENSOR, [], layout)]
+
     # if the number of elements in a tensor is greater than the
     # size of a ciphertext, then the tensor will need to be tiled.
     dims = [Dim(i, length) for i, length in enumerate(shape) if length > 1]

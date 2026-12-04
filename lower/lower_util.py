@@ -23,6 +23,15 @@ def rotate_and_product(base_term, extent, mul_offset, replicate=False):
 
 
 def rotate_and_sum(base_term, extent, mul_offset, replicate=False):
+    """Slot ``s`` gets the sum of slots ``s + i * mul_offset``, ``i < extent``
+    (with `replicate`, ``s - i * mul_offset``).
+
+    A power of two doubles the partial sum ``log2 extent`` times. Any other
+    extent (a piece in a ``Pad``) would then sum past its last index, so it
+    adds a rotated partial sum per set bit instead (``util.window.sum_steps``).
+    """
+    if extent & (extent - 1):
+        return _rotate_and_sum_exact(base_term, extent, mul_offset, replicate)
     num_rots = int(math.ceil(math.log2(extent)))
     for i in range(num_rots):
         rot_amt = int(math.pow(2, i) * mul_offset)
@@ -37,6 +46,41 @@ def rotate_and_sum(base_term, extent, mul_offset, replicate=False):
         summed_ct = rotated_ct + base_term
         base_term = summed_ct
     return base_term
+
+
+def _rotate_and_sum_exact(base_term, extent, mul_offset, replicate):
+    """``rotate_and_sum`` over an extent that is not a power of two.
+
+    ``partial`` sums `size` positions and doubles; each set bit of `extent`
+    adds it, rotated past the positions summed so far.
+    """
+    sign = -1 if replicate else 1
+    total = None
+    done = 0
+    partial = base_term
+    size = 1
+    while True:
+        if extent & size:
+            part = partial
+            if done:
+                part = HETerm(
+                    HEOp.ROT,
+                    [partial, sign * done * mul_offset],
+                    partial.secret,
+                    f"rot-and-sum ({extent},{mul_offset})",
+                )
+            total = part if total is None else part + total
+            done += size
+        if 2 * size > extent:
+            return total
+        rotated = HETerm(
+            HEOp.ROT,
+            [partial, sign * size * mul_offset],
+            partial.secret,
+            f"rot-and-sum ({extent},{mul_offset})",
+        )
+        partial = rotated + partial
+        size *= 2
 
 
 def helper_find_sum_dim(dims, sum_dim):

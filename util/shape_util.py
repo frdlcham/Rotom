@@ -79,7 +79,7 @@ def layout_to_shape_indices(layout):
     dims = layout.ct_dims
     dim_indices = get_dim_indices(dims)
     # Only count non-None dims (replicated/empty dims don't contribute to shape indices)
-    unique_dims = len(set(dim.dim for dim in layout.get_dims() if dim.dim is not None))
+    unique_dims = len(set(dim.dim for dim in layout.pieces() if dim.dim is not None))
 
     # keep only the pertinent dims
     indices_map = {}

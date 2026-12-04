@@ -3,7 +3,7 @@
 import math
 import re
 
-from ir.dim import Dim, DimType
+from ir.dim import Dim, DimType, Pad, flat_pieces, normalize_pads, parse_dims
 from ir.roll import Roll
 from util.util import prod
 
@@ -38,7 +38,8 @@ class Layout:
         """
         self.term = term
         self.rolls = rolls
-        self.dims = dims
+        # a pad's innermost power-of-two pieces are written after it
+        self.dims = normalize_pads(dims) if not rolls else dims
         self.n = n
         self.secret = secret
         self.alignment = {}
@@ -57,6 +58,9 @@ class Layout:
         for dim in self.dims[::-1]:
             if not dim.extent:
                 continue
+            if isinstance(dim, Pad) and dim.extent > n:
+                # a pad lies within one ciphertext (and n is the room left)
+                raise ValueError(f"{dim} does not fit in the {n} slots left")
             if n <= 1:
                 self.ct_dims.insert(0, dim)
             elif dim.extent > n:
@@ -218,6 +222,14 @@ class Layout:
         """Return the list of ciphertext and slot dimensions"""
         return self.ct_dims + self.slot_dims
 
+    def pieces(self):
+        """The ciphertext and slot pieces, a pad's pieces in place of the pad."""
+        return flat_pieces(self.ct_dims + self.slot_dims)
+
+    def has_pads(self):
+        """True when the layout groups pieces in a ``Pad``."""
+        return any(isinstance(dim, Pad) for dim in self.slot_dims)
+
     @staticmethod
     def from_string(layout_str, n, secret=False):
         """
@@ -257,17 +269,10 @@ class Layout:
             ct_dims_str = parts[0].strip()
             dims_str = parts[1].strip()
 
-        # Parse ciphertext dimensions (including replication and gaps)
+        # Parse ciphertext and slot dimensions (R / G forms and pads included)
         if ct_dims_str:
-            ct_dim_matches = re.findall(r"\[([^\]]+)\]", ct_dims_str)
-            for match in ct_dim_matches:
-                # Delegate all parsing (R, G, regular dims) to Dim.parse
-                dims.append(Dim.parse(f"[{match}]"))
-
-        # Parse slot dimensions (may also include R / G forms)
-        slot_dim_matches = re.findall(r"\[([^\]]+)\]", dims_str)
-        for match in slot_dim_matches:
-            dims.append(Dim.parse(f"[{match}]"))
+            dims += parse_dims(ct_dims_str)
+        dims += parse_dims(dims_str)
 
         # Note: Roll parsing is deferred because we need the dimensions first
         # We'll store the roll indices and create the rolls after parsing dimensions

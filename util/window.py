@@ -33,7 +33,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ir.dim import DimType
+from ir.dim import DimType, pad_held, piece_digits, placed_pieces
 from ir.layout import Layout
 
 
@@ -91,14 +91,17 @@ class Window:
         return None
 
 
-def _position_strides(dims):
-    """The position stride of each piece within its ciphertext or slot block."""
-    strides = []
-    stride = 1
-    for dim in reversed(dims):
-        strides.append(stride)
-        stride *= dim.extent
-    return strides[::-1]
+def sum_steps(extent):
+    """The rotations (and adds) of a rotate-and-sum over `extent` positions.
+
+    It doubles ``floor(log2 extent)`` times and adds one rotated partial sum
+    per further set bit of `extent` (``lower.lower_util.rotate_and_sum``):
+    ``log2 extent`` for a power of two.
+    """
+    extent = int(extent)
+    if extent <= 1:
+        return 0
+    return extent.bit_length() - 1 + bin(extent).count("1") - 1
 
 
 def dim_positions(layout, dim, extent):
@@ -115,7 +118,7 @@ def dim_positions(layout, dim, extent):
     ct = np.zeros(1, dtype=np.int64)
     slot = np.zeros(1, dtype=np.int64)
     for dims, in_ct in ((layout.ct_dims, True), (layout.slot_dims, False)):
-        for piece, stride in zip(dims, _position_strides(dims)):
+        for piece, stride in placed_pieces(dims):
             if piece.dim != dim or piece.dim_type != DimType.FILL:
                 continue
             digits = np.arange(piece.extent, dtype=np.int64)
@@ -144,12 +147,13 @@ def _indices_at(layout, shape, positions):
         (layout.ct_dims, positions // n),
         (layout.slot_dims, positions % n),
     ):
-        for piece, stride in zip(dims, _position_strides(dims)):
-            digit = (coord // stride) % piece.extent
+        for piece, digit in piece_digits(dims, coord):
             if piece.dim is None:
                 held &= digit == 0
             else:
                 index[:, piece.dim] += digit * piece.stride
+        # a pad's slots past its pieces hold nothing
+        held &= pad_held(dims, coord)
     held &= (index < np.asarray(shape, dtype=np.int64)).all(axis=1)
     index[~held] = -1
     return index
@@ -338,7 +342,7 @@ def summed_pieces(window, z_layout):
         blocks.append(
             [
                 (at, piece.extent, stride)
-                for at, (piece, stride) in enumerate(zip(dims, _position_strides(dims)))
+                for at, (piece, stride) in enumerate(placed_pieces(dims))
                 if piece.dim in summed and piece.dim_type == DimType.FILL
             ]
         )
@@ -351,7 +355,7 @@ def output_ct(window, z_layout, z_ct):
     summed = {at for at, _, _ in summed_pieces(window, z_layout)[0]}
     out = np.zeros_like(z_ct)
     dims = z_layout.ct_dims
-    for at, (piece, stride) in enumerate(zip(dims, _position_strides(dims))):
+    for at, (piece, stride) in enumerate(placed_pieces(dims)):
         if at not in summed:
             out = out * piece.extent + (z_ct // stride) % piece.extent
     return out
@@ -374,7 +378,7 @@ def window_ops(window, in_layout, z_layout):
     moved = keys[keys[:, 2] != 0]
     rotations = np.unique(moved[:, 1] * n + moved[:, 2]).shape[0]
     _, slot_pieces = summed_pieces(window, z_layout)
-    steps = sum(int(math.ceil(math.log2(extent))) for _, extent, _ in slot_pieces)
+    steps = sum(sum_steps(extent) for _, extent, _ in slot_pieces)
     return {
         "mul": int(keys.shape[0]) + (out_cts if slot_pieces else 0),
         "rot": int(rotations) + out_cts * steps,
@@ -484,16 +488,16 @@ def _free_ct_digits(window, z_layout):
     for dim, label in enumerate(window.z_labels):
         if label in spec.lhs or label in bases:
             continue
-        pieces = [d for d in z_layout.get_dims() if d.dim == dim]
-        if any(d in z_layout.slot_dims for d in pieces):
-            continue
+        if any(d.dim == dim for d in z_layout.pieces()[len(z_layout.ct_dims) :]):
+            continue  # in slots
+        pieces = [d for d in z_layout.ct_dims if d.dim == dim]
         reach = sum((d.extent - 1) * d.stride for d in pieces) + 1
         if pieces and reach <= window.z_shape[dim]:
             free.append(dim)
     dims = z_layout.ct_dims
     return [
         (int(stride), int(piece.extent))
-        for piece, stride in zip(dims, _position_strides(dims))
+        for piece, stride in placed_pieces(dims)
         if piece.dim in free and piece.dim_type == DimType.FILL
     ]
 
@@ -535,7 +539,7 @@ def plaintext_periods(window, in_layout, z_layout):
 def layout_shape(layout):
     """The extent of each dim a layout holds, padding included."""
     shape = {}
-    for piece in layout.ct_dims + layout.slot_dims:
+    for piece in layout.pieces():
         if piece.dim is not None:
             shape[piece.dim] = (
                 shape.get(piece.dim, 1) + (piece.extent - 1) * piece.stride
@@ -574,7 +578,7 @@ def copy_pieces(layout):
         found.append(
             [
                 (int(piece.extent), int(stride))
-                for piece, stride in zip(dims, _position_strides(dims))
+                for piece, stride in placed_pieces(dims)
                 if piece.dim is None and piece.dim_type == DimType.FILL
             ]
         )

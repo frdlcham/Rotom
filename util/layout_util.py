@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ir.dim import Dim, DimType
+from ir.dim import Dim, DimType, Pad, has_pads, normalize_pads, pad_held, piece_digits
 from ir.layout import Layout
 from ir.roll import Roll
 from util.util import prod, split_dim
@@ -45,10 +45,28 @@ def merge_dims(dims, in_roll):
     if not dims:
         return merged_dims
 
+    dims = [
+        # merged pieces grow in place: merge copies of the pad's
+        Pad(merge_dims([copy(p) for p in dim.dims], set()), dim.extent)
+        if isinstance(dim, Pad)
+        else dim
+        for dim in dims
+    ]
+    # and what then ends a pad in a power of two leaves it, to merge outside
+    if any(isinstance(dim, Pad) for dim in dims):
+        dims = normalize_pads(dims)
+        if not dims:
+            return []
     base_dim = copy(dims[0])
     for next_dim in dims[1:]:
-        # don't merge dimensions that are used in rolls
-        if base_dim in in_roll or next_dim in in_roll:
+        # don't merge dimensions that are used in rolls, nor a pad with
+        # anything (its pieces are merged inside it)
+        if (
+            base_dim in in_roll
+            or next_dim in in_roll
+            or isinstance(base_dim, Pad)
+            or isinstance(next_dim, Pad)
+        ):
             merged_dims.append(base_dim)
             base_dim = next_dim
             continue
@@ -322,7 +340,17 @@ def index_layout(layout, indexing_map, cts):
 
 
 def convert_layout_to_mask(layout):
+    """1 at the slots that can hold an element: not past a gap's first
+    position, nor in a pad's empty slots."""
     slot_dims = layout.slot_dims
+    if has_pads(slot_dims):
+        slots = np.arange(layout.n, dtype=np.int64)
+        held = np.ones(layout.n, dtype=bool)
+        for piece, digit in piece_digits(slot_dims, slots):
+            if piece.dim_type == DimType.EMPTY:
+                held &= digit == 0
+        held &= pad_held(slot_dims, slots)
+        return held.astype(int).tolist()
     slot_dim_indices = get_dim_indices(slot_dims)
     mask = [1] * layout.n
     for dim, indices in zip(slot_dims, slot_dim_indices):
@@ -753,6 +781,8 @@ def _get_apply_layout_plan(layout, pt_tensor_ndim: int, *, layout_len: int) -> d
             with open(plan_path, "rb") as f:
                 plan = pickle.load(f)
 
+    if plan is None and has_pads(layout.get_dims()):
+        plan = {"base_indices_by_cts": _pad_layout_indices(layout, layout_len)}
     if plan is None:
         # get base_term indices
         dims = layout.get_dims()
@@ -881,6 +911,34 @@ def _get_apply_layout_plan(layout, pt_tensor_ndim: int, *, layout_len: int) -> d
 
     _APPLY_LAYOUT_PLAN_CACHE[key] = plan
     return plan
+
+
+def _pad_layout_indices(layout, layout_len):
+    """The index rows of a layout with pads, ``(num_ct, n, ndims)``, -1 where
+    a position holds nothing.
+
+    Positions decode digit by digit (``ir.dim.piece_digits``): a gap holds
+    only its first position, a copy every one, and a pad none past its
+    pieces. Out-of-range indices are left for ``apply_layout`` to zero.
+    """
+    if layout.rolls:
+        raise NotImplementedError("rolls over a layout with pads")
+    n = int(layout.n)
+    num_ct = layout_len // n
+    pieces = layout.pieces()
+    ndims = max((p.dim for p in pieces if p.dim is not None), default=0) + 1
+    positions = np.arange(num_ct * n, dtype=np.int64)
+    index = np.zeros((positions.shape[0], ndims), dtype=np.int32)
+    held = np.ones(positions.shape[0], dtype=bool)
+    for dims, coord in ((layout.ct_dims, positions // n), (layout.slot_dims, positions % n)):
+        for piece, digit in piece_digits(dims, coord):
+            if piece.dim_type == DimType.EMPTY:
+                held &= digit == 0
+            elif piece.dim is not None:
+                index[:, piece.dim] += digit * piece.stride
+        held &= pad_held(dims, coord)
+    index[~held] = -1
+    return index.reshape(num_ct, n, ndims)
 
 
 def apply_punctured_layout(pt_tensor, layout):

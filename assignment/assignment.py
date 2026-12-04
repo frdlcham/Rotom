@@ -69,6 +69,18 @@ from util.layout_simplicity import (
 from util.util import round_to_ceiling_power_of_2
 
 
+# the ops whose generators read layouts with pads (``ir.dim.Pad``)
+_PAD_OPS = {
+    TensorOp.TENSOR,
+    TensorOp.CONST,
+    TensorOp.ADD,
+    TensorOp.SUB,
+    TensorOp.MUL,
+    TensorOp.CONV2D,
+    TensorOp.CONV3D,
+}
+
+
 def _better(ranked, best) -> bool:
     """True when a candidate's `(cost, child layouts)` beats the best so far:
     a lower cost, or the same cost up to rounding and smaller child layouts."""
@@ -178,6 +190,8 @@ class LayoutAssignment:
         secret = self.secret.secret[term]
         shape = self.shape.padded_shapes[term]
         cs_kernels = self.get_cs_kernels(term)
+        if term.op not in _PAD_OPS:
+            cs_kernels = self._without_pads(term, cs_kernels)
         match term.op:
             case TensorOp.TENSOR:
                 kernels = gen_tensor(term, secret, shape, self.n)
@@ -311,6 +325,18 @@ class LayoutAssignment:
             self.fuzzer.fuzz_kernel(assignment.kernel, cs_shapes)
 
         return self.combine_kernels(assignment)
+
+    @staticmethod
+    def _without_pads(term, cs_kernels):
+        """The operand kernels whose layouts have no ``Pad``: only the ops in
+        ``_PAD_OPS`` read pads."""
+        kept = [[k for k in ks if not k.layout.has_pads()] for ks in cs_kernels]
+        for ks, all_ks in zip(kept, cs_kernels):
+            if all_ks and not ks:
+                raise NotImplementedError(
+                    f"{term.op} over a layout with pads: {all_ks[0].layout}"
+                )
+        return kept
 
     def canonicalize_kernels(self, kernels):
         """Canonicalizes kernel layouts by sorting ciphertext dimensions.
@@ -645,7 +671,7 @@ class LayoutAssignment:
         for kernel in kernels:
             shape = self.shape.padded_shapes[kernel.layout.term]
             kernel_shape_map = {}
-            for dim in kernel.layout.get_dims():
+            for dim in kernel.layout.pieces():
                 # Skip EMPTY dimensions - they should have dim=None and shouldn't contribute to shape
                 if dim.dim_type == DimType.EMPTY:
                     continue
@@ -677,6 +703,12 @@ class LayoutAssignment:
 
             norm_kernel = [k for k in kernel_shape if k != 1]
             norm_shape = [s for s in shape if s != 1]
+            if kernel.layout.has_pads():
+                # A pad holds a dim's true extent, not the next power of two.
+                true_shape = self.shape.shapes[kernel.layout.term]
+                norm_shape = [
+                    s for s, p in zip(true_shape, shape) if p != 1
+                ]
             # A dim whose extent is not a power of two (a conv's output
             # channel) is held exactly on ciphertexts and padded to the next
             # power of two in slots, or anything between when it is split.

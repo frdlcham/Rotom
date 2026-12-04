@@ -14,7 +14,7 @@ Key functions:
 import math
 from copy import deepcopy as copy
 
-from ir.dim import Dim, DimType
+from ir.dim import Dim, DimType, Pad, flat_pieces
 from ir.kernel import Kernel, KernelOp
 from ir.layout import Layout
 from ir.layout_utils import dimension_merging
@@ -218,10 +218,85 @@ def check_empty_slot_dim(slot_dims):
     return any([dim.dim_type == DimType.EMPTY for dim in slot_dims])
 
 
+def _pad_gaps(slot_dims):
+    """True when a pad of `slot_dims` has a gap inside it."""
+    return any(
+        isinstance(dim, Pad) and any(p.dim_type == DimType.EMPTY for p in dim.dims)
+        for dim in slot_dims
+    )
+
+
+def compact_into_pads(ct_dims, slot_dims):
+    """Ciphertext pieces moved into the gaps inside pads.
+
+    Each gap, innermost first, takes the finest digits of a ciphertext piece:
+    as many as the gap holds, when the gap is a multiple of that, or the whole
+    piece when it is smaller. The piece is the innermost one of a dim the
+    slots do not hold at all (a conv's output channel, in the gap its input
+    channel left), else the innermost one that holds a dim. A gap need
+    not be a power of two, and neither need the piece: what is left of it
+    stays on ciphertexts, rounded up (``[c:184:1]`` into ``[G:5]`` leaves
+    ``[c:37:5]``; index 184 lies past the tensor and is never held).
+
+    Returns:
+        (ct_dims, slot_dims), or None when no gap could be filled
+    """
+    ct_dims = list(ct_dims)
+    slot_dims = list(slot_dims)
+    moved = False
+    for at, dim in enumerate(slot_dims):
+        if not isinstance(dim, Pad):
+            continue
+        pieces = list(dim.dims)
+        for i in range(len(pieces) - 1, -1, -1):
+            gap = pieces[i]
+            held = [j for j, c in enumerate(ct_dims) if c.dim is not None]
+            if gap.dim_type != DimType.EMPTY or not held:
+                continue
+            in_slots = {p.dim for p in flat_pieces(slot_dims[:at] + slot_dims[at + 1 :])}
+            in_slots |= {p.dim for p in pieces}
+            only_ct = [j for j in held if ct_dims[j].dim not in in_slots]
+            j = (only_ct or held)[-1]
+            source = ct_dims[j]
+            take = min(gap.extent, source.extent)
+            if gap.extent % take:
+                continue
+            filled = [Dim(source.dim, take, source.stride)]
+            if gap.extent // take > 1:
+                filled.insert(0, Dim(None, gap.extent // take, 1, DimType.EMPTY))
+            pieces[i : i + 1] = filled
+            rest = math.ceil(source.extent / take)
+            if rest > 1:
+                ct_dims[j] = Dim(source.dim, rest, source.stride * take)
+            else:
+                ct_dims.pop(j)
+            moved = True
+        slot_dims[at] = Pad(pieces, dim.extent)
+    if not moved:
+        return None
+    return ct_dims, slot_dims
+
+
 def find_compaction(kernel):
     """Apply compaction to a kernel, if applicable"""
 
     layout = kernel.layout
+    if layout.ct_dims and not layout.rolls and _pad_gaps(layout.slot_dims):
+        compacted = compact_into_pads(layout.ct_dims, layout.slot_dims)
+        if compacted is not None:
+            ct_dims, slot_dims = compacted
+            # Out of a pad, slot strides are powers of two; a piece that left
+            # digits in a pad whose gap is not one stays on ciphertexts.
+            if (
+                ct_dims
+                and check_empty_slot_dim(slot_dims)
+                and all(not (d.stride & (d.stride - 1)) for d in ct_dims)
+            ):
+                ct_dims, slot_dims = compaction_heuristic(ct_dims, slot_dims)[0]
+            compacted_layout = dimension_merging(
+                Layout(layout.term, [], ct_dims + slot_dims, layout.n, layout.secret)
+            )
+            return Kernel(KernelOp.COMPACT, [kernel], compacted_layout)
     # find gap dimensions in layout
     if layout.ct_dims and not layout.rolls and check_empty_slot_dim(layout.slot_dims):
         # all_new_dims = self.naive_compaction(layout.ct_dims, layout.slot_dims)

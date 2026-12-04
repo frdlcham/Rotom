@@ -7,7 +7,7 @@ from copy import deepcopy as copy
 
 from assignment.alignment import paired_pieces
 from frontends.tensor import TensorOp
-from ir.dim import Dim, DimType
+from ir.dim import Dim, DimType, Pad
 from ir.kernel import Kernel, KernelOp
 from ir.layout import Layout
 from ir.roll import Roll
@@ -503,6 +503,9 @@ def _dims_like(dims, partners):
     an axis of extent 1, whatever extents the two operands were padded to."""
     out = []
     for piece in dims:
+        if isinstance(piece, Pad):
+            out.append(Pad(_dims_like(piece.dims, partners), piece.extent))
+            continue
         if piece.dim_type == DimType.EMPTY or piece.dim is None:
             out.append(copy(piece))
             continue
@@ -1294,6 +1297,40 @@ def _paired_dims(a_dims, b_dims):
     return pairs, a_at, b_at
 
 
+def _elementwise_pad_dims(a_dims, b_dims, lhs_out, rhs_out):
+    """The output pieces of an elementwise op over two layouts with pads, or
+    None.
+
+    The two layouts have to be built alike, pad for pad and piece for piece
+    with the same extents: then every position holds the same element of
+    both, and each output piece is the operand's that holds a dim there.
+    """
+    if len(a_dims) != len(b_dims):
+        return None
+    out = []
+    for a_dim, b_dim in zip(a_dims, b_dims):
+        if isinstance(a_dim, Pad) != isinstance(b_dim, Pad):
+            return None
+        if a_dim.extent != b_dim.extent:
+            return None
+        if isinstance(a_dim, Pad):
+            inner = _elementwise_pad_dims(a_dim.dims, b_dim.dims, lhs_out, rhs_out)
+            if inner is None:
+                return None
+            out.append(Pad(inner, a_dim.extent))
+        elif a_dim.dim is not None:
+            if b_dim.dim is not None and (
+                lhs_out[a_dim.dim] != rhs_out[b_dim.dim] or a_dim.stride != b_dim.stride
+            ):
+                return None
+            out.append(_renumbered(a_dim, lhs_out))
+        elif b_dim.dim is not None:
+            out.append(_renumbered(b_dim, rhs_out))
+        else:
+            out.append(a_dim)
+    return out
+
+
 def output_layout(term, spec, a_kernel, b_kernel):
     """The output kernel of a binary operator over two aligned operand kernels.
 
@@ -1303,6 +1340,29 @@ def output_layout(term, spec, a_kernel, b_kernel):
     lhs_out = spec.lhs_out_dims()
     rhs_out = spec.rhs_out_dims()
     match term.op:
+        case TensorOp.ADD | TensorOp.SUB | TensorOp.MUL if (
+            a_kernel.layout.has_pads() or b_kernel.layout.has_pads()
+        ):
+            output_dims = _elementwise_pad_dims(
+                a_kernel.layout.get_dims(), b_kernel.layout.get_dims(), lhs_out, rhs_out
+            )
+            if output_dims is None:
+                return None
+            output_layout = dimension_merging(
+                Layout(
+                    term,
+                    [],
+                    output_dims,
+                    a_kernel.layout.n,
+                    a_kernel.layout.secret or b_kernel.layout.secret,
+                )
+            )
+            layout_op = {
+                TensorOp.ADD: KernelOp.ADD,
+                TensorOp.SUB: KernelOp.SUB,
+                TensorOp.MUL: KernelOp.MUL,
+            }[term.op]
+            return Kernel(layout_op, [a_kernel, b_kernel], output_layout)
         case TensorOp.ADD | TensorOp.SUB | TensorOp.MUL:
             # Each piece of the output is the piece of the operand that holds
             # a dim there. Replication faces the other operand's pieces, which

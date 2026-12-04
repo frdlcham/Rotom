@@ -7,7 +7,7 @@ the IR module to avoid circular imports with util.layout_util.
 
 from copy import copy as copy
 
-from ir.dim import DimType
+from ir.dim import DimType, Pad, normalize_pads
 from ir.layout import Layout
 from ir.roll import Roll
 
@@ -18,10 +18,28 @@ def merge_dims(dims, in_roll):
     if not dims:
         return merged_dims
 
+    dims = [
+        # merged pieces grow in place: merge copies of the pad's
+        Pad(merge_dims([copy(p) for p in dim.dims], set()), dim.extent)
+        if isinstance(dim, Pad)
+        else dim
+        for dim in dims
+    ]
+    # and what then ends a pad in a power of two leaves it, to merge outside
+    if any(isinstance(dim, Pad) for dim in dims):
+        dims = normalize_pads(dims)
+        if not dims:
+            return []
     base_dim = copy(dims[0])
     for next_dim in dims[1:]:
-        # don't merge dimensions that are used in rolls
-        if base_dim in in_roll or next_dim in in_roll:
+        # don't merge dimensions that are used in rolls, nor a pad with
+        # anything (its pieces are merged inside it)
+        if (
+            base_dim in in_roll
+            or next_dim in in_roll
+            or isinstance(base_dim, Pad)
+            or isinstance(next_dim, Pad)
+        ):
             merged_dims.append(base_dim)
             base_dim = next_dim
             continue

@@ -131,6 +131,10 @@ def gen_binop(term, cs_kernels, shapes, roll_flag):
                 # a plaintext laid out like the other operand
                 replicated_kernels.append((a_cs_placeholder, b_cs_placeholder))
                 continue
+            if a.layout.has_pads() or b.layout.has_pads():
+                # no replication into a pad: built alike, or not at all
+                replicated_kernels.append((a_cs_placeholder, b_cs_placeholder))
+                continue
             replicated = replicate_dimensions(
                 a_cs_placeholder, b_cs_placeholder, shapes, alignment
             )
@@ -150,6 +154,10 @@ def gen_binop(term, cs_kernels, shapes, roll_flag):
             # a plaintext, laid out like the other operand
             matched = match_public_kernel(alignment, *kernels, left=side == 0)
             matched_layouts = [] if matched is None else [matched]
+        elif any(kernel.layout.has_pads() for kernel in kernels):
+            # Two secret layouts with pads go together only as they are
+            # (``output_layout`` checks that they are built alike).
+            matched_layouts = [kernels] if term.op != TensorOp.MATMUL else []
         else:
             # add conversions or rolls to align layouts
             matched_layouts = match_layout(spec, kernels, alignment, roll_flag)
@@ -159,6 +167,8 @@ def gen_binop(term, cs_kernels, shapes, roll_flag):
             output_kernel = output_layout(
                 term, spec, matched_a_kernel, matched_b_kernel
             )
+            if output_kernel is None:
+                continue
             # try compacting if no rolls are applied:
             if not output_kernel.layout.rolls:
                 compacted_kernel = find_compaction(output_kernel)
