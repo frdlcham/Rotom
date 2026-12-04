@@ -286,7 +286,7 @@ class LayoutAssignment:
 
         set_plaintext_slot_price(self.plaintext_weight / self.n)
         if self.use_egraph:
-            self.egraph = LayoutEGraph(self.comp)
+            self.egraph = LayoutEGraph(self.comp, self.shape.shapes)
 
         for term in self.comp.post_order():
             operands = term.cs[0] if term.op == TensorOp.CONCAT else term.cs

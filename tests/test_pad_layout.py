@@ -259,3 +259,73 @@ def test_ops_that_do_not_read_pads_say_so():
     x = TensorTerm.Tensor("x", [3, 8], True, "pad([0:3:1][1:8:1], 32)")
     with pytest.raises(NotImplementedError, match="pads"):
         _run(TensorTerm.sum(x, 1), {"x": np.ones((3, 8))}, 32)
+
+
+# ---------------------------------------------------------------------------
+# the e-graph rule that makes pads (``assignment.egraph.PadGroups``)
+# ---------------------------------------------------------------------------
+
+
+def _pad_groups(layout, shape, n):
+    from assignment.egraph import PadGroups, Readers
+
+    readers = Readers(conv_input=True, shape=shape)
+    dims = Layout.from_string(layout, n, True).get_dims()
+    return [
+        Layout(None, [], [d.copy() for d in new], n, True).layout_str()
+        for new in PadGroups().rewrite(list(dims), readers)
+    ]
+
+
+def test_pad_groups_shrinks_each_run_to_its_true_extents():
+    """T = 3 and H = W = 6 under stride steps: the top pieces of T, H and W
+    hold 3 of their 4 indices."""
+    found = _pad_groups(
+        "[2:2:1][3:2:1][1:4:1][2:4:2][3:4:2][0:4:1]", (4, 3, 6, 6), 1024
+    )
+    # all three, the freed slots outermost or right after the pad
+    assert "[G:2][2:2:1][3:2:1]pad([1:3:1][2:3:2][3:3:2], 32)[0:4:1]" in found
+    assert "[2:2:1][3:2:1]pad([1:3:1][2:3:2][3:3:2], 32)[G:2][0:4:1]" in found
+    # two of them (9 of 16 slots frees none)
+    assert "[2:2:1][3:2:1]pad([1:3:1][2:3:2], 16)[3:4:2][0:4:1]" in found
+    assert "[2:2:1][3:2:1][1:4:1]pad([2:3:2][3:3:2], 16)[0:4:1]" in found
+    assert len(found) == 4
+
+
+def test_pad_groups_needs_two_dims_to_group():
+    assert _pad_groups("[1:4:1][0:4:1][2:8:1]", (4, 3, 8), 128) == []
+    assert _pad_groups("[0:4:1][2:8:1]", (4, 1, 8), 32) == []
+
+
+def test_pad_groups_skips_copies_and_layouts_with_pads():
+    assert _pad_groups("[1:4:1][R:2:1][2:8:1]", (1, 3, 6), 64) == []
+    assert _pad_groups("pad([1:3:1][2:6:1], 32)", (1, 3, 6), 32) == []
+
+
+def test_pad_groups_lowers_the_cost_of_the_small_block(monkeypatch):
+    """The SMALL block's layout search with and without the rule."""
+    import functools
+
+    import assignment.assignment as assignment_module
+    from assignment.assignment import LayoutAssignment
+    from assignment.egraph import ChannelsInnermost, LayoutEGraph, StrideSteps
+    from ir.kernel_cost import KernelCost
+    from tests.e2e.movinet.test_movinet_block import EGRAPH
+    from tests.test_util import get_default_args
+
+    def search():
+        term, _ = block_ir(SMALL)
+        args = get_default_args()
+        args.n = SMALL.n
+        for name, value in EGRAPH.items():
+            setattr(args, name, value)
+        return KernelCost(LayoutAssignment(term, args).run(), "lan").total_cost()
+
+    with_pads = search()
+    monkeypatch.setattr(
+        assignment_module,
+        "LayoutEGraph",
+        functools.partial(LayoutEGraph, rules=(ChannelsInnermost(), StrideSteps())),
+    )
+    without = search()
+    assert with_pads < 0.6 * without

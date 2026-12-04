@@ -37,8 +37,13 @@ The rules, from hand-optimized MoViNet layouts:
   together (``[d:s:1] ... [d:e/s:s]``) lets one rotation move a whole
   residue. Strides are taken to be powers of two.
 
-Grouping dims before padding them to a power of two is not a rule yet: a
-layout pads each dim on its own.
+- ``PadGroups``: a dim whose extent is not a power of two is padded to one,
+  and the slots past its extent are empty. Grouping some of those dims (and
+  the pieces between them) in one ``pad([..], N)`` pads their product once
+  instead of each on its own: ``[1:4:1][2:4:2][3:4:2]`` over T = 3, H = W = 6
+  (with ``[2:2:1][3:2:1]`` outside) is ``pad([1:3:1][2:3:2][3:3:2], 32)``, 27
+  slots of 32 instead of 64. Fewer slots means fewer ciphertexts, or slots a
+  convolution's output can refill (``gen_compaction.compact_into_pads``).
 """
 
 from __future__ import annotations
@@ -49,7 +54,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 from frontends.tensor import TensorOp, TensorTerm
 from frontends.tensor_args import Conv2dArgs, Conv3dArgs
-from ir.dim import Dim, DimType
+from ir.dim import Dim, DimType, Pad, has_pads
 from ir.kernel import Kernel, KernelOp
 from ir.layout import Layout
 from ir.layout_utils import dimension_merging
@@ -85,11 +90,13 @@ class Readers:
             read the term's spatial dims, through elementwise ops and stride-1
             convolutions (which keep each spatial index)
         conv_input: the term is the input of a convolution
+        shape: the term's true (unpadded) extent per dim
     """
 
     compressing: bool = False
     strides: Dict[int, set] = field(default_factory=dict)
     conv_input: bool = False
+    shape: Tuple[int, ...] = ()
 
 
 def _conv_args(term):
@@ -219,7 +226,77 @@ class StrideSteps(Rule):
                         yield [residue] + before + [steps] + after
 
 
-RULES: Tuple[Rule, ...] = (ChannelsInnermost(), StrideSteps())
+class PadGroups(Rule):
+    """Pieces of dims whose true extent is not a power of two, and the pieces
+    between them, grouped in one pad at their true extents.
+
+    A dim's top piece (its largest stride ``s``) holds ``ceil(true / s)``
+    indices of its ``extent``: ``[2:4:2]`` over H = 6 holds 3. Each run of
+    the layout from one such piece to another, at least two of them, becomes
+    ``pad([..], N)``: those pieces shrink to what they hold, the gaps in the
+    run go, the other pieces stay, and ``N`` is the product rounded up to a
+    power of two. The slots the run frees are a gap either right after the
+    pad, so the pieces outside it stay where they were, or outermost in the
+    slots (``Layout`` puts them there), so outer pieces move down, maybe off
+    the ciphertexts.
+
+    A layout that already has a pad is left alone.
+    """
+
+    name = "pad-groups"
+
+    def fires(self, readers):
+        return readers.conv_input and any(
+            not _is_power_of_2(extent) for extent in readers.shape
+        )
+
+    def rewrite(self, dims, readers):
+        if has_pads(dims):
+            return
+        held = self._held(dims, readers.shape)
+        shrunk = sorted(held)
+        for i, start in enumerate(shrunk):
+            for end in shrunk[i + 1 :]:
+                run = dims[start : end + 1]
+                if any(p.dim is None and p.dim_type == DimType.FILL for p in run):
+                    continue  # a pad holds no copies
+                pieces = [
+                    Dim(p.dim, held[start + at], p.stride) if start + at in held
+                    else p.copy()
+                    for at, p in enumerate(run)
+                    if p.dim_type != DimType.EMPTY
+                ]
+                filled = math.prod(p.extent for p in pieces)
+                pad = Pad(pieces, 1 << (filled - 1).bit_length())
+                freed = math.prod(p.extent for p in run) // pad.extent
+                before, after = list(dims[:start]), list(dims[end + 1 :])
+                yield before + [pad] + after
+                if freed > 1:
+                    gap = Dim(None, freed, 1, DimType.EMPTY)
+                    yield before + [pad, gap] + after
+
+    @staticmethod
+    def _held(dims, shape):
+        """``{at: extent}``: the top pieces that hold fewer indices than
+        their extent, and how many they hold."""
+        top = {}
+        for at, piece in enumerate(dims):
+            if piece.dim_type != DimType.FILL or not isinstance(piece.dim, int):
+                continue
+            if piece.dim >= len(shape):
+                continue
+            if piece.dim not in top or piece.stride > dims[top[piece.dim]].stride:
+                top[piece.dim] = at
+        held = {}
+        for dim, at in top.items():
+            piece = dims[at]
+            count = -(-shape[dim] // piece.stride)
+            if count < piece.extent:
+                held[at] = count
+        return held
+
+
+RULES: Tuple[Rule, ...] = (ChannelsInnermost(), StrideSteps(), PadGroups())
 
 
 # ---------------------------------------------------------------------------
@@ -254,12 +331,15 @@ class LayoutEGraph:
     def __init__(
         self,
         comp,
+        shapes: Optional[Dict] = None,
         rules: Tuple[Rule, ...] = RULES,
         max_rounds: int = 3,
         max_sources: int = 4,
-        max_new: int = 256,
+        max_new: int = 512,
     ):
         self.readers = find_readers(comp)
+        for term, readers in self.readers.items():
+            readers.shape = tuple((shapes or {}).get(term, ()))
         self.rules = rules
         self.max_rounds = max_rounds
         self.max_sources = max_sources
@@ -321,7 +401,7 @@ class LayoutEGraph:
         old = kernel.layout
         try:
             layout = Layout(term, [], [d.copy() for d in dims], old.n, old.secret)
-        except AssertionError:
+        except (AssertionError, ValueError):
             return None
         layout.ct_dims = sorted(layout.ct_dims, key=lambda d: (d.dim is None, d.dim, d.stride))
         # encode in place
