@@ -37,8 +37,8 @@ def test_two_consumers_read_one_layout_of_a_term():
     assert all(len(found) == 1 for found in _layouts_per_term(kernel).values())
     ops = [k.op for k in kernel.post_order()]
     # the 3x3 conv once, and the gate's 1x1 conv
-    assert ops.count(KernelOp.CONV_DIRECT) == 2
-    assert _he_ops(Lower(kernel).run()) == {"mul": 52, "rot": 39, "add": 63}
+    assert ops.count(KernelOp.CONV_DIRECT) + ops.count(KernelOp.CONV_DIAGONAL) == 2
+    assert _he_ops(Lower(kernel).run()) == {"mul": 48, "rot": 39, "add": 64}
 
 
 def test_a_strided_conv_with_two_consumers_is_computed_once():

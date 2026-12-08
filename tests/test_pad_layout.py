@@ -249,7 +249,11 @@ def test_block_on_a_pad_layout():
         if t.op.name == "TENSOR" and t.cs[0] == "x":
             t.layout = "[2:2:1][3:2:1];pad([2:3:2][3:3:2][1:3:1][0:4:1], 128)"
     kernel = _run(term, inputs, 128)
-    expand, depthwise, project = _kernel(kernel, KernelOp.CONV_DIRECT)
+    expand, depthwise, project = [
+        k
+        for k in kernel.post_order()
+        if k.op in (KernelOp.CONV_DIRECT, KernelOp.CONV_DIAGONAL)
+    ]
     assert depthwise.cs[0].layout.num_ct() == 8
     assert depthwise.layout.num_ct() == 2
     assert kernel.layout.layout_str() == "pad([2:3:1][3:3:1][1:3:1], 32)[0:4:1]"
@@ -328,4 +332,6 @@ def test_pad_groups_lowers_the_cost_of_the_small_block(monkeypatch):
         functools.partial(LayoutEGraph, rules=(ChannelsInnermost(), StrideSteps())),
     )
     without = search()
-    assert with_pads < 0.6 * without
+    # 955 against 1181; before the diagonal 1x1 kernel (CONV_DIAGONAL) made
+    # the expand cheap without pads, 971 against 1736
+    assert with_pads < without

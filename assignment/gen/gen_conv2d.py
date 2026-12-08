@@ -10,15 +10,18 @@ Key functions:
 - apply_replication: Applies replication to a kernel (used by pooling)
 - conv_window: The window of a CONV2D term
 - direct_kernels: The direct kernel of one input layout, and its compaction
+- diagonal_kernel: The diagonal (Halevi-Shoup) kernel of a 1x1 convolution
 - gen_conv2d: Main function for generating convolution layouts
 """
 
 from copy import deepcopy as copy
+from dataclasses import replace
 
 from assignment.alignment import conv_spec
 from assignment.gen.gen_compaction import find_compaction
 from assignment.gen.gen_window import (
     FILLS,
+    diagonal_dims,
     direct_dims,
 )
 from frontends.tensor_args import Conv2dArgs
@@ -125,6 +128,15 @@ def direct_kernels(term, window, a_kernel):
         if best is None or cost < best[0]:
             best = (cost, {kernel, compacted})
             best_fill = fill
+    kernel = diagonal_kernel(term, window, a_kernel)
+    if kernel is not None:
+        compacted = find_compaction(kernel)
+        cost = KernelCost(compacted, "lan").total_cost()
+        # print(f"  diagonal cost={cost:.2f}")
+        # print(f"           direct:  {kernel}")
+        if best is None or cost < best[0]:
+            best = (cost, {kernel, compacted})
+            best_fill = "diagonal"
     # if best:
     #     print(f"  kept: {best_fill} (cost={best[0]:.2f})")
     # else:
@@ -132,6 +144,34 @@ def direct_kernels(term, window, a_kernel):
     # print("amount: ", len(best[1]) if best else 0)
     # print("\n\n")
     return best[1] if best else set()
+
+
+def diagonal_kernel(term, window, a_kernel):
+    """The diagonal (Halevi-Shoup) kernel of a 1x1 convolution, or None.
+
+    The output channel takes the input channel's slots (``diagonal_dims``)
+    and the input channel is summed by adding the groups, each the input
+    rotated by one diagonal's shift times that diagonal of the filter
+    (``util.window.Window.diagonal``). Only a 1x1 convolution is offered: the
+    taps of a larger one multiply the diagonals' shifts.
+    """
+    if window.spec.relations and any(
+        window.extent(relation.offset) != 1 for relation in window.spec.relations
+    ):
+        return None
+    window = replace(window, diagonal=True)
+    a_layout = a_kernel.layout
+    dims = diagonal_dims(window, a_layout)
+    if dims is None:
+        return None
+    layout = Layout(term, [], dims, a_layout.n, a_layout.secret)
+    if window_mismatches(window, a_layout, layout):
+        return None
+    try:
+        window_keys(window, a_layout, layout)
+    except ValueError:
+        return None
+    return Kernel(KernelOp.CONV_DIAGONAL, [a_kernel, layout, window], layout)
 
 
 def gen_conv2d(term, cs_kernels, shapes):

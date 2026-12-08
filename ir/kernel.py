@@ -29,7 +29,7 @@ class KernelOp(Enum):
     Operation Categories:
         Tensor ops: TENSOR, CS, CONST, ADD, SUB, MUL, SUM, MEAN, PRODUCT
         Matrix ops: MATMUL, BSGS_MATMUL, STRASSEN_MATMUL
-        Convolution: CONV_DIRECT
+        Convolution: CONV_DIRECT, CONV_DIAGONAL
         Polynomial: POLY
         Conversions: CONVERSION
         Replications: REPLICATE
@@ -53,6 +53,7 @@ class KernelOp(Enum):
     BSGS_MATMUL = "BSGS_MATMUL"
     STRASSEN_MATMUL = "STRASSENS"
     CONV_DIRECT = "CONV_DIRECT"
+    CONV_DIAGONAL = "CONV_DIAGONAL"
     # poly
     POLY = "POLY"
     POLY_CALL = "POLY_CALL"
@@ -217,6 +218,7 @@ class Kernel:
                 | KernelOp.AVG_POOL2D
                 | KernelOp.CAST
                 | KernelOp.CONV_DIRECT
+                | KernelOp.CONV_DIAGONAL
             ):
                 res = []
                 _res, _seen = self.cs[0].helper_post_order(seen)

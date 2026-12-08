@@ -18,6 +18,7 @@ from ir.kernel import KernelOp
 from util.util import get_slot_dims, prod
 from util.window import (
     conversion_layouts,
+    diagonal_ops,
     plaintext_periods,
     relayout_ops,
     summed_pieces,
@@ -610,6 +611,25 @@ class KernelCost:
             ops["pt"] = ops.get("pt", 0) + int(periods.sum())
         return ops
 
+    def conv_diagonal_ops(self, ops):
+        """The operations of a diagonal (Halevi-Shoup) convolution, with its
+        baby-step/giant-step split (``util.window.diagonal_ops``).
+
+        Args:
+            ops: Dictionary of operation counts
+
+        Returns:
+            dict: Updated operation counts
+        """
+        a_kernel, z_layout, window = self.kernel.cs
+        for op, count in diagonal_ops(window, a_kernel.layout, z_layout).items():
+            ops[op] += count
+        if _PLAINTEXT_SLOT_PRICE:
+            # a roll keeps a plaintext's period
+            periods = plaintext_periods(window, a_kernel.layout, z_layout)
+            ops["pt"] = ops.get("pt", 0) + int(periods.sum())
+        return ops
+
     # -------------------------------------------------------------------------
     # Aggregated operation counting across families
     # -------------------------------------------------------------------------
@@ -667,6 +687,8 @@ class KernelCost:
                 ops = self.strassen_ops(ops)
             case KernelOp.CONV_DIRECT:
                 ops = self.conv_direct_ops(ops)
+            case KernelOp.CONV_DIAGONAL:
+                ops = self.conv_diagonal_ops(ops)
             case KernelOp.ROLL:
                 ops = self.roll_ops(ops)
             case KernelOp.BSGS_ROLL:
@@ -808,6 +830,9 @@ class KernelCost:
                         # the weights, then the mask after a sum over slots
                         _, z_layout, window = term.cs
                         d += 2 if summed_pieces(window, z_layout)[1] else 1
+                    case KernelOp.CONV_DIAGONAL:
+                        # the rolled diagonals; nothing is masked
+                        d += 1
                     case _:
                         raise NotImplementedError(term.op)
         return d

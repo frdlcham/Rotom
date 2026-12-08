@@ -57,8 +57,9 @@ BLOCK = BlockShape(32, 184, 56, 5, 28, (5, 3, 3), (1, 2, 2), n=32768)
 SMALL = BlockShape(4, 8, 4, 3, 6, (3, 3, 3), (1, 2, 2), n=1024)
 
 
-def block_ir(shape: BlockShape, seed: int = 0):
-    """The block over a secret ``x`` of shape ``[C, T, H, W]``.
+def block_ir(shape: BlockShape, seed: int = 0, x_layout: str | None = None):
+    """The block over a secret ``x`` of shape ``[C, T, H, W]``, in
+    ``x_layout`` if given, else in a layout the search picks.
 
     Returns:
         (term, inputs): the output ``[filters, T, H/2, W/2]`` and the value of
@@ -82,7 +83,7 @@ def block_ir(shape: BlockShape, seed: int = 0):
 
     kt, kh, kw = shape.kernel
     out = _out_extent(shape.size, shape.stride[1])
-    x = TensorTerm.Tensor("x", list(inputs["x"].shape), True)
+    x = TensorTerm.Tensor("x", list(inputs["x"].shape), True, x_layout)
 
     # 1: expand 1x1x1, weight [C_out, C_in, 1, 1, 1]
     w = public("expand/w", (shape.expand, shape.channels, 1, 1, 1), shape.channels)
@@ -179,6 +180,21 @@ def test_block_compiles():
     term, inputs = block_ir(BLOCK)
     kernel = _run(term, inputs, BLOCK.n)
     _show_layouts(kernel)
+
+
+# x ([C, T, H, W]) with H's low 4 over ciphertexts; W's low 4, the 7x7 H/W
+# grid and T in a 1024-slot pad group; C in the high slots. In [T, H, W, C]
+# order (as written for movinet_a0's NHWC-style dims) this is
+#   [1:4:1] ; pad([2:4:1][1:7:4][2:7:4][0:5:1], 1024)[3:32:1]
+BLOCK_EDWARD_LAYOUT = "[2:4:1] ; pad([3:4:1][2:7:4][3:7:4][1:5:1], 1024)[0:32:1]"
+
+
+@pytest.mark.slow
+def test_block_compiles_with_input_layout():
+    term, inputs = block_ir(BLOCK, x_layout=BLOCK_EDWARD_LAYOUT)
+    kernel = _run(term, inputs, BLOCK.n)
+    _show_layouts(kernel)
+
 
 @pytest.mark.slow
 def test_block_compiles_with_egraph():

@@ -99,7 +99,8 @@ def test_conv3d_matches_eval(case, n):
     in_shape, filter_shape, stride, padding, depthwise = CASES[case]
     term, inputs = _terms(in_shape, filter_shape, stride, padding, depthwise)
     kernel = _run(term, inputs, n)
-    assert any(k.op == KernelOp.CONV_DIRECT for k in kernel.post_order())
+    # a 1x1 conv may take the diagonal kernel
+    assert any(k.op in (KernelOp.CONV_DIRECT, KernelOp.CONV_DIAGONAL) for k in kernel.post_order())
 
 
 def test_a_temporal_conv_over_frames_on_ciphertexts_does_not_rotate():
@@ -144,7 +145,7 @@ def test_two_plus_one_d_block_matches_eval():
     y = TensorTerm.depthwise_conv3d(y, w["temporal"], 1, CAUSAL_3)
     y = TensorTerm.conv3d(y, w["project"], 1, "same")
     kernel = _run(y, inputs, 2048)
-    assert sum(k.op == KernelOp.CONV_DIRECT for k in kernel.post_order()) == 4
+    assert sum(k.op in (KernelOp.CONV_DIRECT, KernelOp.CONV_DIAGONAL) for k in kernel.post_order()) == 4
 
 
 def test_a_conv3d_costs_what_its_circuit_does():

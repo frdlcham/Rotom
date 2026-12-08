@@ -94,7 +94,10 @@ def test_every_plan_computes_the_convolution(c_in, c_out, size, k, stride, n):
     plans = [
         search.combine_kernels(deepcopy(plan)) for plan in search.kernels[term].values()
     ]
-    assert any(kernel.op == KernelOp.COMPACT for kernel in plans)
+    # a 1x1 conv's diagonal kernel holds its output channel compactly
+    assert any(
+        kernel.op in (KernelOp.COMPACT, KernelOp.CONV_DIAGONAL) for kernel in plans
+    )
     for kernel in plans:
         circuit = Lower(kernel).run()
         results = Toy(circuit, inputs, args).run()

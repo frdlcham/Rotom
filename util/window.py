@@ -24,6 +24,8 @@ Key functions:
 - window_keys: the groups of a window under two layouts
 - window_mismatches: why a layout of ``Z`` is not aligned with the input
 - window_ops: the HE operation counts of the kernel
+- bsgs_block, diagonal_ops: the baby-step/giant-step split of a diagonal
+  kernel (``Window.diagonal``) and its HE operation counts
 - relayout_keys: the groups that move a tensor from one layout to another
 - GroupWeights: the filter elements one group multiplies by
 """
@@ -45,6 +47,12 @@ class Window:
         spec: the operator's spec (``assignment.alignment.conv_spec``)
         in_shape, filter_shape, out_shape: unpadded extents, in label order
         pads: the padding before each windowed axis, in relation order
+        diagonal: ``Z`` is the output itself: the labels both operands hold
+            and the output drops (the input channel) are summed by adding the
+            groups, not held in ``Z`` and summed by a rotate-and-sum. This is
+            the diagonal (Halevi-Shoup) method: the output channel takes the
+            input channel's slots, and the group with shift ``d`` multiplies
+            the input rotated by ``d`` by the filter's ``d``-th diagonal.
     """
 
     spec: object
@@ -52,16 +60,24 @@ class Window:
     filter_shape: tuple
     out_shape: tuple
     pads: tuple
+    diagonal: bool = False
+
+    @property
+    def shared(self):
+        """The labels both operands hold and the output drops (the input
+        channel)."""
+        spec = self.spec
+        return tuple(
+            label for label in spec.lhs if label in spec.rhs and label not in spec.out
+        )
 
     @property
     def z_labels(self):
-        """The output labels, then the labels both operands hold and the
-        output drops."""
-        spec = self.spec
-        shared = tuple(
-            label for label in spec.lhs if label in spec.rhs and label not in spec.out
-        )
-        return tuple(spec.out) + shared
+        """The output labels, then (unless `diagonal`) the labels both
+        operands hold and the output drops."""
+        if self.diagonal:
+            return tuple(self.spec.out)
+        return tuple(self.spec.out) + self.shared
 
     @property
     def z_shape(self):
@@ -237,6 +253,16 @@ def _label_terms(window, in_layout, z_layout, z_dim):
     return np.stack([z_ct[z_at], in_ct[in_at], in_slot[in_at] - z_slot[z_at]], axis=1)
 
 
+def _summed_terms(window, in_layout, label):
+    """A label a diagonal window sums by adding groups: every index of it is
+    read from wherever the input holds it, into the same ``Z`` position."""
+    lhs_dim = window.spec.lhs.index(label)
+    in_ct, in_slot = dim_positions(in_layout, lhs_dim, window.in_shape[lhs_dim])
+    if (in_ct < 0).any():
+        raise ValueError(f"layout does not hold every index of {label}")
+    return np.stack([np.zeros_like(in_ct), in_ct, in_slot], axis=1)
+
+
 def _unique_keys(keys, n, num_in_ct):
     keys[:, 2] %= n
     code = (keys[:, 0] * num_in_ct + keys[:, 1]) * n + keys[:, 2]
@@ -262,16 +288,24 @@ def window_keys(window, in_layout, z_layout):
     spec = window.spec
     for label in spec.lhs:
         if label not in window.z_labels and spec.relation_of(label) is None:
+            if window.diagonal and label in window.shared:
+                continue
             raise NotImplementedError(
                 f"input label {label} is neither kept nor windowed"
             )
     n = int(z_layout.n)
     num_in_ct = max(int(in_layout.num_ct()), 1)
+    terms_per_label = [
+        _label_terms(window, in_layout, z_layout, z_dim)
+        for z_dim in range(len(window.z_labels))
+    ]
+    if window.diagonal:
+        terms_per_label += [
+            _summed_terms(window, in_layout, label) for label in window.shared
+        ]
     keys = np.zeros((1, 3), dtype=np.int64)
-    for z_dim in range(len(window.z_labels)):
-        terms = _unique_keys(
-            _label_terms(window, in_layout, z_layout, z_dim), n, num_in_ct
-        )
+    for terms in terms_per_label:
+        terms = _unique_keys(terms, n, num_in_ct)
         keys = (keys[:, None, :] + terms[None, :, :]).reshape(-1, 3)
         keys = _unique_keys(keys, n, num_in_ct)
     if len(_KEY_CACHE) >= 4096:
@@ -386,6 +420,88 @@ def window_ops(window, in_layout, z_layout):
     }
 
 
+def bsgs_split(keys, n, block):
+    """Each group's shift as a baby step and a giant step.
+
+    ``shift = baby + giant (mod n)``, with ``baby = shift mod block``: the
+    input is rotated by the baby step and the giant step is applied to the
+    sum of the products that share it, so one giant rotation per (``Z``
+    ciphertext, giant step) replaces a rotation per group.
+
+    Returns:
+        (baby, giant): one each per row of `keys`, ``0 <= giant < n``
+    """
+    shift = keys[:, 2] % n
+    baby = shift % block
+    return baby, (shift - baby) % n
+
+
+def bsgs_rotations(keys, n, block):
+    """The rotations of a BSGS split: (baby, giant), the distinct nonzero
+    (input ciphertext, baby step) and (``Z`` ciphertext, giant step)."""
+    baby, giant = bsgs_split(keys, n, block)
+    babies = np.unique(keys[baby != 0, 1] * n + baby[baby != 0]).shape[0]
+    giants = np.unique(keys[giant != 0, 0] * n + giant[giant != 0]).shape[0]
+    return int(babies), int(giants)
+
+
+def bsgs_block(window, in_layout, z_layout):
+    """The baby-step block with the fewest rotations, a power of two.
+
+    ``block = n`` rotates only the input (the plain diagonal method) and
+    ``block = 1`` only the sums. The smallest block wins a tie.
+    """
+    keys = window_keys(window, in_layout, z_layout)
+    n = int(z_layout.n)
+    best = None
+    block = 1
+    while block <= n:
+        rotations = sum(bsgs_rotations(keys, n, block))
+        if best is None or rotations < best[0]:
+            best = (rotations, block)
+        block *= 2
+    return best[1]
+
+
+def diagonal_ops(window, in_layout, z_layout):
+    """The HE operations of a diagonal kernel: ``{"mul", "rot", "add"}``.
+
+    - one multiply per group, by its rolled diagonal: nothing is left in the
+      slots ``Z`` does not hold, so there is no mask
+    - the baby and giant rotations of the best block (``bsgs_block``)
+    - one add per group beyond the first of its ``Z`` ciphertext: products
+      sum into their giant step's partial sum, and the partial sums into
+      the ciphertext
+    """
+    keys = window_keys(window, in_layout, z_layout)
+    n = int(z_layout.n)
+    babies, giants = bsgs_rotations(keys, n, bsgs_block(window, in_layout, z_layout))
+    z_cts = np.unique(keys[:, 0]).shape[0]
+    return {
+        "mul": int(keys.shape[0]),
+        "rot": babies + giants,
+        "add": int(keys.shape[0]) - int(z_cts),
+    }
+
+
+class RolledWeights:
+    """A group's plaintext rolled by its giant step.
+
+    The product is summed with others and the sum rotated by `giant`, so
+    the weight for ``Z`` slot ``s`` sits at slot ``s - giant``.
+    """
+
+    def __init__(self, weights, giant):
+        self.weights = weights
+        self.giant = int(giant)
+
+    def __repr__(self):
+        return f"{self.weights!r} rolled {self.giant}"
+
+    def vector(self, source):
+        return np.roll(self.weights.vector(source), self.giant)
+
+
 class GroupWeights:
     """The plaintext of one group.
 
@@ -429,6 +545,10 @@ class GroupWeights:
                 related &= x[:, lhs_dim] == values[label]
                 continue
             relation = spec.relation_of(label)
+            if relation is None:
+                # a diagonal window's summed label: any index the input holds
+                values[label] = x[:, lhs_dim]
+                continue
             tap = (
                 x[:, lhs_dim]
                 - relation.stride * values[relation.base]

@@ -16,11 +16,14 @@ Key functions:
 - filter_dims: the filter layout that faces a replicated input layout
 - output_dims: the output layout of a replicated input and its filter
 - direct_dims: the intermediate and output layouts of a direct kernel
+- diagonal_dims: the output layout of a diagonal (Halevi-Shoup) kernel
 """
 
 import math
+from dataclasses import replace
 
 from ir.dim import Dim, DimType, Pad
+from ir.layout import Layout
 from util.util import prod, round_to_ceiling_power_of_2
 
 
@@ -295,3 +298,73 @@ def direct_dims(window, a_layout, fill):
         elif not in_ct:
             out_into.append(Dim(None, piece.extent, 1, DimType.EMPTY))
     return z_dims, out_dims
+
+
+def diagonal_dims(window, a_layout):
+    """The output layout of a diagonal kernel (``Window.diagonal``).
+
+    It is the direct kernel's ``Z`` (``direct_dims`` with ``fill="none"``)
+    with the input channel's slot pieces given to the output channel,
+    innermost first: the Halevi-Shoup packing, where output channel ``i``
+    takes the slot of input channel ``i``. The input channel's ciphertext
+    pieces go, since the groups' sum adds them up, and what the slots do not
+    hold of the output channel goes on a leading ciphertext piece.
+
+    Args:
+        window: the operator, with ``diagonal`` set
+        a_layout: the input's layout, without rolls
+
+    Returns:
+        The output's pieces, or None when the input channel has no slot
+        piece outside a pad or the operator has no single output channel.
+    """
+    spec = window.spec
+    channels = [
+        label
+        for label in spec.out
+        if label not in spec.lhs and window.window_of(label) is None
+    ]
+    if len(channels) != 1 or len(window.shared) != 1:
+        return None
+    out_dim = spec.out.index(channels[0])
+    direct = replace(window, diagonal=False)
+    # the input channel's index in the direct kernel's Z
+    summed = direct.z_labels.index(window.shared[0])
+
+    dims = direct_dims(direct, a_layout, "none")
+    if dims is None:
+        return None
+    z = Layout(None, [], dims[0], a_layout.n, a_layout.secret)
+    if any(
+        isinstance(piece, Pad) and any(p.dim == summed for p in piece.dims)
+        for piece in z.slot_dims
+    ):
+        return None
+    ct_dims = [d for d in z.ct_dims if d.dim not in (out_dim, summed)]
+    slot_dims = list(z.slot_dims)
+
+    extent = window.extent(channels[0])
+    room = round_to_ceiling_power_of_2(extent)
+    stride = 1
+    found = False
+    for at in range(len(slot_dims) - 1, -1, -1):
+        piece = slot_dims[at]
+        if piece.dim != summed or piece.dim_type != DimType.FILL:
+            continue
+        found = True
+        if room == 1:
+            slot_dims[at] = Dim(None, piece.extent, 1, DimType.EMPTY)
+            continue
+        take = min(piece.extent, room)
+        filled = [Dim(out_dim, take, stride)]
+        if take < piece.extent:
+            filled.insert(0, Dim(None, piece.extent // take, 1, DimType.EMPTY))
+        slot_dims[at : at + 1] = filled
+        room //= take
+        stride *= take
+    if not found:
+        return None
+    leading = []
+    if math.ceil(extent / stride) > 1:
+        leading.append(Dim(out_dim, math.ceil(extent / stride), stride))
+    return leading + ct_dims + slot_dims

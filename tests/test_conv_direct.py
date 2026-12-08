@@ -307,7 +307,8 @@ def test_conv_matches_eval(in_shape, filter_shape, stride, padding, layout):
     inputs = {"a": rng.normal(size=in_shape), "b": rng.normal(size=filter_shape)}
     n = 64 if layout and ";" in layout else 256
     kernel = _run(TensorTerm.conv2d(a, b, stride, padding), inputs, n)
-    assert any(k.op == KernelOp.CONV_DIRECT for k in kernel.post_order())
+    # a 1x1 conv may take the diagonal kernel
+    assert any(k.op in (KernelOp.CONV_DIRECT, KernelOp.CONV_DIAGONAL) for k in kernel.post_order())
 
 
 def test_two_convs_match_eval_and_count_the_first_conv():
